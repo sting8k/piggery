@@ -67,6 +67,15 @@ func (e *env) top(args []string) error {
 		_, err = kc.CallInto(proto.VerbReload, core.ReloadArgs{AdminTarget: core.AdminTarget{Target: id}}, &r)
 		return r, err
 	}
+	tm.retry = func(id string) error {
+		kc, err := e.connect()
+		if err != nil {
+			return err
+		}
+		defer kc.Close()
+		_, err = kc.CallInto(proto.VerbRetry, core.AdminTarget{Target: id}, &core.AgentResult{})
+		return err
+	}
 	own := func(f func(c *Client) error) error { // its own connection: the model's is busy with the next fetch
 		kc, err := e.connect()
 		if err != nil {
@@ -98,6 +107,9 @@ const (
 	topEvents = 8
 	tailKeep  = 200 // readable tail lines kept for the selected worker: the Tail draws what fits of them
 )
+
+// topSaveLogs is how often top writes what it read to the log cache, after its first read.
+const topSaveLogs = time.Minute
 
 type topModel struct {
 	cols    []string // display.columns: what the lists show after the name
@@ -132,6 +144,7 @@ type topModel struct {
 
 	kill     func(id string) error                     // kills a worker (the same verb as `piggery kill`, on a connection of its own)
 	reload   func(id string) (core.AgentResult, error) // reloads a worker (`piggery reload`, on a connection of its own)
+	retry    func(id string) error                     // tells a worker to continue (`piggery retry`, on a connection of its own)
 	killing  killAsk                                   // the worker `x` asked about, until y or another key
 	killNote string                                    // the answer to the last `x`, until the next key
 
@@ -144,12 +157,16 @@ type topModel struct {
 	setModel   func(core.ModelArgs) error        // applies a model and thinking level (the verb `model`), on a connection of its own
 	still      bool                              // View keeps the last frame: the message changed nothing drawn (the mouse moved within one target), or a drag motion waits for its tick
 	frame      string                            // the last frame drawn
+
+	// logsSaved is when a fetch last wrote logs to the log cache (logcache.go): after the first
+	// read, then at most once a minute, so the next top or ps --json reads on from there.
+	logsSaved time.Time
 }
 
 // killAsk is the worker `x` is asking to kill.
 type killAsk struct{ id, name string }
 
-// reloaded is the result of a reload: the text to show.
+// reloaded is the result of a reload or a retry: the text to show.
 type reloaded struct{ note string }
 
 // killed is the result of a kill.
@@ -168,7 +185,7 @@ func newTopModel(c *Client, dir string) *topModel {
 	h := help.New()
 	h.Styles = helpStyles()
 	h.ShortSeparator = "   "
-	// Its first read starts from what ps --json last read (logcache.go), not from the start of each log.
+	// Its first read starts from what top or ps --json last read (logcache.go), not from the start of each log.
 	saved := loadTopState(dir)
 	return &topModel{c: c, dir: dir, modelRow: -1, side: true, events: saved.Events, notices: saved.Notices, mouse: true, saved: saved, keys: newTopKeys(), help: h,
 		cols: server.DisplayColumns, logs: loadLogCache(dir)}
@@ -176,10 +193,10 @@ func newTopModel(c *Client, dir string) *topModel {
 
 // topKeys are top's keys; the footer shows the short list, ? the full one.
 type topKeys struct {
-	Next, Prev, Up, Down, Preview, Close, Events, Notices, Mouse, Kill, Reload, Help, Quit key.Binding
-	PgUp, PgDown, Home, End                                                                key.Binding // ? only
-	Model                                                                                  key.Binding
-	mouseOn                                                                                bool // what the m entry says
+	Next, Prev, Up, Down, Preview, Close, Events, Notices, Mouse, Kill, Reload, Retry, Help, Quit key.Binding
+	PgUp, PgDown, Home, End                                                                       key.Binding // ? only
+	Model                                                                                         key.Binding
+	mouseOn                                                                                       bool // what the m entry says
 }
 
 func newTopKeys() topKeys {
@@ -197,7 +214,8 @@ func newTopKeys() topKeys {
 		Notices: b([]string{"n"}, "n", "notices"),
 		Mouse:   b([]string{"m"}, "m", "mouse"),
 		Kill:    b([]string{"x"}, "x", "kill worker"),
-		Reload:  b([]string{"r"}, "r", "reload worker (config as it is now)"),
+		Retry:   b([]string{"r"}, "r", "retry worker (stopped on an error): mail it \"Continue.\""),
+		Reload:  b([]string{"R"}, "R", "reload worker (config as it is now)"),
 		Model:   b([]string{"M"}, "M", "model"),
 		Help:    b([]string{"?"}, "?", "help"),
 		Quit:    b([]string{"q", "ctrl+c"}, "q", "quit"),
@@ -211,18 +229,21 @@ func newTopKeys() topKeys {
 
 func (k topKeys) ShortHelp() []key.Binding { return append(k.look(), k.act()...) }
 
-// look is the footer's first line: move and look. act is the second: act and toggle, with the short
-// names of the keys whose full list entry is longer.
+// look is the footer's first line: move, look and toggle. act is the second: what acts on the
+// selected worker, then help and quit, with the short names of the keys whose full list entry is
+// longer. The second line also holds the daemon's version, so it is the shorter one.
 func (k topKeys) look() []key.Binding {
-	return []key.Binding{k.Down, k.Next, k.Preview, k.Close}
+	// mouse says its state, in a cell as wide for "on" as for "off", so the grid does not shift
+	mouse := key.NewBinding(key.WithKeys("m"), key.WithHelp("m", fmt.Sprintf("%-9s", "mouse "+onOff(k.mouseOn))))
+	return []key.Binding{k.Down, k.Next, k.Preview, k.Close, k.Events, k.Notices, mouse}
 }
 
 func (k topKeys) act() []key.Binding {
-	// it says its state, in a cell as wide for "on" as for "off", so the grid does not shift
-	mouse := key.NewBinding(key.WithKeys("m"), key.WithHelp("m", fmt.Sprintf("%-9s", "mouse "+onOff(k.mouseOn))))
 	all := key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "all keys"))
 	kill := key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "kill"))
-	return []key.Binding{kill, k.Model, k.Events, k.Notices, mouse, all, k.Quit} // M next to x: the footer drops entries from the end, and these two are the actions on a worker
+	retry := key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "retry"))
+	reload := key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "reload"))
+	return []key.Binding{kill, retry, reload, k.Model, all, k.Quit} // the footer drops entries from the end; keyLines dims M (index 3)
 }
 
 func onOff(on bool) string {
@@ -234,7 +255,7 @@ func onOff(on bool) string {
 
 func (k topKeys) FullHelp() [][]key.Binding {
 	k.Mouse.SetHelp("m", "mouse "+onOff(k.mouseOn)+" (off: select text)")
-	return [][]key.Binding{{k.Next, k.Prev}, {k.Down, k.PgUp, k.Home}, {k.Preview, k.Close}, {k.Events, k.Notices, k.Mouse, k.Kill, k.Reload, k.Model, k.Help, k.Quit}}
+	return [][]key.Binding{{k.Next, k.Prev}, {k.Down, k.PgUp, k.Home}, {k.Preview, k.Close}, {k.Events, k.Notices, k.Mouse, k.Kill, k.Retry, k.Reload, k.Model, k.Help, k.Quit}}
 }
 
 // tailState follows one log incrementally: a worker's run log or a session's transcript.
@@ -259,10 +280,11 @@ type logState struct {
 }
 
 type fetched struct {
-	ps   proto.PsResult
-	tail tailState
-	logs map[string]logState
-	err  error
+	ps        proto.PsResult
+	tail      tailState
+	logs      map[string]logState
+	logsSaved time.Time // set when this fetch wrote logs to the log cache
+	err       error
 }
 
 type tick struct{}
@@ -274,12 +296,17 @@ func (m *topModel) Init() tea.Cmd { return m.fetch() }
 func (m *topModel) fetch() tea.Cmd {
 	sel, _ := m.tailTarget()
 	on, tail, logs := m.sideShown() && m.tailable(sel), m.tail, m.logs
+	save := time.Since(m.logsSaved) >= topSaveLogs
 	return func() tea.Msg {
 		var f fetched
 		if _, f.err = m.c.CallInto(proto.VerbPs, core.StateArgs{Events: topEvents}, &f.ps); f.err != nil {
 			return f
 		}
 		f.logs = readLogs(m.dir, f.ps, logs)
+		if save { // here, before the model owns f.logs: its readers are not in use
+			saveLogCache(m.dir, f.logs)
+			f.logsSaved = time.Now()
+		}
 		if !on || sel == "" {
 			return f
 		}
@@ -295,7 +322,7 @@ func (m *topModel) fetch() tea.Cmd {
 		}
 		if tail.worker != sel || tail.path != path {
 			// A new log: its last lines, read back from its end (not the whole file).
-			lines, off, reader, err := lastLines(path, newReader, tailKeep, false)
+			lines, off, reader, err := workerLines(r, path, newReader, tailKeep, false)
 			if err != nil {
 				f.err = err
 				return f
@@ -382,6 +409,8 @@ func (m *topModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.askKill()
 		case key.Matches(msg, k.Reload):
 			return m, m.reloadSel()
+		case key.Matches(msg, k.Retry):
+			return m, m.retrySel()
 		case key.Matches(msg, k.Model): // the picker without the mouse, for the selected worker when its model can change
 			if mem, team := m.selMember(); mem != nil && view.Pickable(*mem, team.ID, m.ps.Closed) {
 				return m, m.openPicker(*mem)
@@ -466,6 +495,9 @@ func (m *topModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 		m.ps, m.logs, m.loaded = msg.ps, msg.logs, true
+		if !msg.logsSaved.IsZero() {
+			m.logsSaved = msg.logsSaved
+		}
 		if id, _ := m.tailTarget(); msg.tail.worker == id { // a team's line follows its gate's
 			m.tail = msg.tail
 		}
@@ -480,30 +512,41 @@ func (m *topModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // readLogs brings every run log of each headless member, and each session's transcript, up to
 // date, reading only what each file gained since the last call (prev, by path; not modified). A
 // worker's logs are one file per run (driver/local.LogPath), so turns add up across resumes; a
-// session's are its transcript's.
+// session's are its transcript's. The logs of a participant that is gone are not read: what prev
+// has of them stays (they gain nothing while it is gone), and one never read shows "-". They are
+// most of the bytes on a long-used machine, and top folds gone members.
 func readLogs(dir string, ps proto.PsResult, prev map[string]logState) map[string]logState {
-	out := map[string]logState{}
-	session := func(t *core.Transcript) {
-		if newReader, ok := sessionReader(t); ok {
-			if st, ok := advanceLog(t.Path, newReader, prev[t.Path]); ok {
-				out[t.Path] = st
+	out, seen := map[string]logState{}, map[string]bool{} // seen: read for a live row
+	read := func(path string, newReader func() transcriptReader, gone bool) {
+		if gone { // a live row of the same session (it moved to a team) has read it, or will
+			if st, ok := prev[path]; ok && !seen[path] {
+				out[path] = st
 			}
+			return
+		}
+		seen[path] = true
+		if st, ok := advanceLog(path, newReader, prev[path]); ok {
+			out[path] = st
+		}
+	}
+	session := func(t *core.Transcript, gone bool) {
+		if newReader, ok := sessionReader(t); ok {
+			read(t.Path, newReader, gone)
 		}
 	}
 	for _, s := range ps.Solos {
-		session(s.Transcript)
+		session(s.Transcript, s.State == "gone")
 	}
 	for _, t := range teamsOf(ps) {
 		for _, mem := range t.Members {
+			gone := mem.State == "gone"
 			if !view.Logged(mem) {
-				session(mem.Transcript)
+				session(mem.Transcript, gone)
 				continue
 			}
 			paths, _ := filepath.Glob(filepath.Join(filepath.Dir(local.LogPath(dir, mem.ID, "run")), "*.jsonl"))
 			for _, path := range paths {
-				if st, ok := advanceLog(path, formats[driverLog], prev[path]); ok {
-					out[path] = st
-				}
+				read(path, formats[driverLog], gone)
 			}
 		}
 	}
@@ -805,7 +848,7 @@ func (m *topModel) askKill() {
 	m.killNote = view.KillNote(name, false, "")
 }
 
-// reloadSel is `r`: reload the selected worker in the background (no question: nothing is lost, its
+// reloadSel is `R`: reload the selected worker in the background (no question: nothing is lost, its
 // turn ends first), or say why it cannot be.
 func (m *topModel) reloadSel() tea.Cmd {
 	mem, team := m.selMember()
@@ -828,6 +871,31 @@ func (m *topModel) reloadSel() tea.Cmd {
 			return reloaded{"reload " + name + ": " + err.Error()}
 		}
 		return reloaded{r.Text}
+	}
+}
+
+// retrySel is `r`: tell the selected worker to continue, in the background (no question: it only
+// gets a mail), or say why it cannot be; the daemon refuses a worker in a turn.
+func (m *topModel) retrySel() tea.Cmd {
+	mem, _ := m.selMember()
+	switch {
+	case mem == nil:
+		m.killNote = "select a worker to retry"
+		return nil
+	case !mem.Headless:
+		m.killNote = mem.Name + " is not a headless worker: type in its own window"
+		return nil
+	}
+	m.killNote = "retrying " + mem.Name + "…"
+	retry, id, name := m.retry, mem.ID, mem.Name
+	return func() tea.Msg {
+		if retry == nil {
+			return reloaded{"retry " + name + ": no connection"}
+		}
+		if err := retry(id); err != nil {
+			return reloaded{"retry " + name + ": " + err.Error()}
+		}
+		return reloaded{"told " + name + " to continue"}
 	}
 }
 

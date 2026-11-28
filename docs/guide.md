@@ -34,7 +34,7 @@ shows one. Install and first steps are in the [README](../README.md).
    from each. You keep talking to the gate, in your own session.
 
 Built-in templates: `lead-peer` (a lead owns the plan and judges the results; peers own scopes and speak up with evidence),
-`slp` (a supervisor steers a lane: one lead, peers with separate scopes), `council` (a chair asks
+`slp` (a supervisor steers lanes, one per separate part: each has a lead, and peers with separate scopes), `council` (a chair asks
 members for independent views on one decision), `amp-like` (a lead does the work and calls an oracle
 or a reviewer that answers once), `dual-lens` (a chair settles one hard question or review
 with two lenses on different models), `advisor` (read-only advice on a hard decision, from one agent), `gastown-like` (a mayor splits the work, polecats do each task on
@@ -100,7 +100,8 @@ piggery abort w1              # cancel its current turn (like Esc); it stays ali
 piggery model w1 HP/kimi-k3   # its model from the next turn; --thinking high for the level
 piggery kill w1               # stop its process now (short: piggery x w1; in top: x, then y)
 piggery resume w1             # start a stopped worker again in its session
-piggery reload w1             # restart it in its session with the config as it is now (after its turn; in top: r)
+piggery retry w1              # its turn stopped on an error: mail it "Continue." (in top: r)
+piggery reload w1             # restart it in its session with the config as it is now (after its turn; in top: R)
 piggery team down demo        # close a team: workers stopped, nothing is acked
 ```
 
@@ -112,7 +113,7 @@ on a team or on that line folds or opens it, and `top` remembers it.
 
 When a worker's turn ends on an error (a model API that stayed overloaded, say) it sits idle and does
 not wake itself. The member it reports to gets one mail from the engine: who it is, its task and the
-error. Mail the worker to go on, or `tail` it. A gate's failed turn on team mail still goes to your
+error. Mail the worker to go on, `piggery retry` it (`r` in `top`), or `tail` it. A gate's failed turn on team mail still goes to your
 notify hooks (`failed`), not to a second mail.
 
 `top` has one tab per project (a directory), between **All** and **Closed**; move with `←/→` or click.

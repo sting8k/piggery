@@ -48,6 +48,16 @@ func (e *env) resumeCmd(args []string) error {
 	})
 }
 
+func (e *env) retryCmd(args []string) error {
+	a, _, err := e.target("retry", args, 0, "retry <worker> [--team T]")
+	if err != nil {
+		return err
+	}
+	return do(e, proto.VerbRetry, a, func(w io.Writer, r core.AgentResult) {
+		fmt.Fprintf(w, "told %s to continue\n", a.Target)
+	})
+}
+
 func (e *env) reloadCmd(args []string) error {
 	fs := e.flags("reload")
 	var a core.ReloadArgs

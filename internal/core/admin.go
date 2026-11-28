@@ -151,6 +151,46 @@ func (e *Engine) Resume(ctx context.Context, a AdminTarget) (AgentResult, error)
 	}, "", false)
 }
 
+// Retry asks a headless worker whose turn stopped short (a network or provider error the harness
+// gave up on: a failed turn does not wake itself) to go on in its session: one engine mail, kind
+// retry, body "Continue.". An idle worker gets it as any mail; a stopped one (gone, parked) is
+// resumed (Resume) and reads it first; a refused resume leaves it waiting in the inbox. A worker
+// in a turn has nothing to retry. Core never reads the body.
+func (e *Engine) Retry(ctx context.Context, a AdminTarget) (AgentResult, error) {
+	var w participant
+	if err := e.inTx(ctx, func(t *txn) error {
+		var err error
+		if w, err = t.participantForAdmin(a.Target, a.Team); err != nil {
+			return err
+		}
+		if err := t.requireHeadless(w, "tell a session to go on in its own window"); err != nil {
+			return err
+		}
+		var closed sql.NullInt64
+		if err := t.QueryRowContext(t.ctx, `SELECT closed_at FROM teams WHERE id=?`, w.team).Scan(&closed); err != nil {
+			return internal(err)
+		}
+		if closed.Valid {
+			return errf(CodeInvalid, "%s's team is closed", w.name)
+		}
+		if w.state != "idle" && w.state != "gone" && w.state != "parked" {
+			return errf(CodeInvalid, "%s is %s; only an idle or stopped worker is retried", w.name, w.state)
+		}
+		_, err = t.insertMessage(newID(t.now), "", w.team, AddrEngine, w.id, kindRetry, "", "", "Continue.")
+		return err
+	}); err != nil {
+		return AgentResult{}, err
+	}
+	if w.state == "idle" {
+		e.notifyAfterCommit(w.id)
+		return AgentResult{ParticipantID: w.id, RunID: w.run}, nil
+	}
+	return e.Resume(ctx, a)
+}
+
+// kindRetry is the kind of Retry's mail.
+const kindRetry = "retry"
+
 type ModelArgs struct {
 	AdminTarget
 	Model    string `json:"model,omitempty"`    // as the worker's harness names it (pi: provider/model); "" keeps it

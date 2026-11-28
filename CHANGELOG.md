@@ -1,5 +1,56 @@
 # Changelog
 
+## v0.14.0 - 2026-11-29
+
+A worker whose turn stopped on an error can be told to go on with `piggery retry` (`r` in `top`), `top` starts in about a second on a machine with many logs, and the `slp` template splits a goal into lanes whose Leads give every scope to a Peer.
+
+Upgrade: `piggery update`. No integration moves and the database is unchanged (schema 31), so open
+sessions need no restart.
+
+### New
+
+- **`piggery retry <worker>`** (and `r` in `top`) tells a worker whose turn stopped on an error that its
+  harness gave up on (a network or provider outage) to go on: it gets one engine mail, `Continue.`, kind
+  `retry`, in the same session. A stopped worker is resumed first, under the limits of `piggery resume`;
+  a worker in a turn is refused.
+
+### Changed
+
+- **`R` reloads a worker in `top`** (it was `r`, which now retries it). The footer's second line lists
+  the keys that act on the selected worker: `x kill`, `r retry`, `R reload`, `M model`.
+- **The `slp` template opens a lane for each separate part** of the goal (one with its own outcome
+  and check, large enough to need its own plan), and runs side by side the lanes that do not wait
+  on each other; before, the Supervisor kept to one lane unless parts were clearly apart. What
+  several lanes build on is its own lane, and a lane that builds on it starts once what it needs is
+  written down and the owning lane says it will hold (else after the merge). A Lead's brief says
+  what its lane owns and what it must not change, a Lead takes a problem with a shared part to the
+  Supervisor, and the Supervisor tells every Lead it touches. A goal that does not split is still
+  one lane. A Lead gives every scope to a Peer, also when the lane is one scope, and does none
+  itself. An unchanged copy of the template is updated; one you edited is kept.
+- **The `general-policy` prompt** (lead-peer and slp roles) asks for a time limit on a check that
+  can hang (one that waits on another process, a server or a signal). An unchanged copy in
+  `~/.piggery/rules` is updated; one you edited is kept.
+
+### Fixed
+
+- **A worker's tail no longer goes blank after a reload or resume.** Each run writes its own log, and
+  `piggery tail` and the Tail in `top` read only the current one: a worker just restarted showed nothing,
+  and for the seconds its new run took to start `top` said `not_found: … has no log: not a worker`. Its
+  tail now shows its last run's log while the new run starts, and goes back into earlier runs (after a
+  `-- run <id>` line, as `tail -f` writes) while the current run has fewer lines than asked.
+- **A session whose process ended right after it joined no longer stays `idle` forever** in `ps` and
+  `top`. A pi, omp, dsh or opencode process that quit between joining and identifying (for example
+  one started and stopped at once by another app) left a solo that never went `gone`, so `gc` never
+  removed it and the same session could not join again. It now goes `gone` when its connection
+  closes. Solos left over from before go `gone` when `piggery update` restarts the daemon.
+- **`piggery top` starts fast again.** It read the log cache but never wrote it, so each start read
+  every log again from where `ps --json` last stopped (on a busy machine: 1.6 GB, about 50 s before
+  the first frame). top now writes the cache after its first read and then once a minute. Reading
+  the logs for ctx and turns also no longer builds a tail line for every record and skips records
+  that cannot count without parsing them, and it does not read the logs of members and sessions that
+  are `gone` (they no longer grow): a read with no cache took 80 s there, now 1 s. A gone member keeps
+  the ctx and turns read while it was live; one never read shows `-`.
+
 ## v0.13.0 - 2026-11-18
 
 A worker can be reloaded in its session with the config as it is now, a member whose turn fails tells its lead, and a pi `inbox` wait no longer waits out mail that has just arrived.

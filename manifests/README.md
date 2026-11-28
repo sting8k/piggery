@@ -62,9 +62,11 @@ own one scope inside the lane, and may push back on the plan with evidence.
 flowchart TD
     H(["You"]) --> S["supervisor<br/>goal, trade-offs, what you must decide"]
     S -. starts .-> L["lead<br/>one per lane: plan, integration"]
+    S -. starts .-> L2["lead<br/>another lane"]
     L -. starts .-> P1["peer<br/>one scope"]
     L -. starts .-> P2["peer<br/>one scope"]
     S <--> L
+    S <--> L2
     L <--> P1
     L <--> P2
     S -. "reads the lead's log" .-> L
@@ -72,8 +74,12 @@ flowchart TD
 
 The supervisor talks only to leads and watches a lane by reading its lead's log, so the lane's
 plan stays in one place. A lead writes to its peers as a person would, so a peer sees only its work
-and the one who gives it. One lane is the default; more lanes only when the parts really are
-separate.
+and the one who gives it. Each part with its own outcome and check, large enough to need its own
+plan, gets a lane; lanes that do not wait on each other run side by side. A lane that builds on
+another starts once what it needs is written down and its owner says it will hold, else after the
+merge. A lead gives every scope to a peer and does none itself. Leads do not hear each other: the
+supervisor carries what one lane finds to the lanes it touches. A goal that does not split this way
+is one lane.
 
 ## council
 

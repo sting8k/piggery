@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
+
+	"github.com/sting8k/piggery/internal/server"
 )
 
 // shortTmp is where a test makes the short dir of a daemon: unix socket paths are length-limited
@@ -16,6 +20,27 @@ func shortTmp() string {
 		return ""
 	}
 	return "/tmp"
+}
+
+// daemon runs a daemon in a short temp dir until the test ends and returns the dir.
+func daemon(t *testing.T) string {
+	dir, err := os.MkdirTemp(shortTmp(), "pg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx, server.Config{Dir: dir}) }()
+	t.Cleanup(func() { cancel(); <-done; os.RemoveAll(dir) })
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if c, err := Dial(dir, false); err == nil {
+			c.Close()
+			return dir
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server did not come up")
+		}
+	}
 }
 
 // setHome makes dir the user's home: HOME on unix, USERPROFILE on Windows (os.UserHomeDir).

@@ -288,9 +288,10 @@ func TestStopAndTailOwnership(t *testing.T) {
 // reuses the model chosen at spawn, even after the chain would choose another. Regression (live
 // test): resume with a task dropped the task and answered ok, so the supervisor waited for a
 // handback that could not come. The task is given as at spawn.
-// tail names a worker's driver log only for the run it has now. One that was a headless worker and
-// went on as an interactive session (new run, no process of piggery's) shows its transcript, not
-// its old driver log (seen live: a session's `tail` showed records from days before).
+// tail names a worker's driver log only for the run it has now, or its last run while the new one
+// starts. One that was a headless worker and went on as an interactive session (new run, no process
+// of piggery's) shows its transcript, not its old driver log (seen live: a session's `tail` showed
+// records from days before).
 func TestWorkerLogIsOfTheCurrentRunOnly(t *testing.T) {
 	f := newAgentFixture(t)
 	w := f.spawn(t, f.lead, "w1")
@@ -298,12 +299,20 @@ func TestWorkerLogIsOfTheCurrentRunOnly(t *testing.T) {
 	if err != nil || got.RunID != w.RunID || got.Transcript != nil {
 		t.Fatalf("running worker: %+v, %v; want its run %s", got, err, w.RunID)
 	}
-	if _, err := f.db.Exec(`UPDATE participants SET run_id='session-run', transcript='/s/x.jsonl', transcript_format='pi' WHERE id=?`, w.ParticipantID); err != nil {
+	if _, err := f.db.Exec(`UPDATE participants SET run_id='session-run', mode='interactive', state='idle', transcript='/s/x.jsonl', transcript_format='pi' WHERE id=?`, w.ParticipantID); err != nil {
 		t.Fatal(err)
 	}
 	got, err = f.e.WorkerLog(ctx, core.WorkerLogArgs{Worker: "w1"})
 	if err != nil || got.RunID != "" || got.Transcript == nil || got.Transcript.Path != "/s/x.jsonl" {
 		t.Fatalf("worker that went on as a session: %+v, %v; want its transcript and no run", got, err)
+	}
+	// A worker starting a new run (reload, resume) has no process of it yet: its last run's log, not
+	// "not a worker" (seen live in top's Tail after r).
+	if _, err := f.db.Exec(`UPDATE participants SET run_id='next-run', state='requested', transcript=NULL WHERE id=?`, w.ParticipantID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = f.e.WorkerLog(ctx, core.WorkerLogArgs{Worker: "w1"}); err != nil || got.RunID != w.RunID {
+		t.Fatalf("worker starting a new run: %+v, %v; want its last run %s", got, err, w.RunID)
 	}
 }
 
@@ -1178,5 +1187,71 @@ func TestAdminResume(t *testing.T) {
 	}
 	if len(f.rt.Starts()) != 2 {
 		t.Fatalf("starts %d; want nothing started for a running worker", len(f.rt.Starts()))
+	}
+}
+
+// The admin retries a worker whose turn failed (piggery retry): an idle one gets the engine mail
+// "Continue." and is woken; one in a turn is refused; a stopped one is resumed in its session and
+// reads the mail first.
+func TestAdminRetry(t *testing.T) {
+	f := newAgentFixture(t)
+	var notified []string
+	core.WithNotify(func(id string) { notified = append(notified, id) })(f.e)
+	spawned, err := f.e.Agent(ctx, f.lead, core.AgentArgs{Action: core.AgentSpawn, Role: "worker", Name: "w1", Task: "build it"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := f.e.Authenticate(ctx, spawned.ParticipantID, f.rt.Starts()[0].Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := func(a core.HarnessEventArgs) {
+		t.Helper()
+		if _, err := f.e.HarnessEvent(ctx, w, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retries := func(c core.Caller) (n int) {
+		t.Helper()
+		d, err := f.e.Inbox(ctx, c, core.InboxArgs{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range d {
+			if m.From == "engine" && m.Kind == "retry" && m.Body == "Continue." {
+				n++
+			}
+		}
+		return n
+	}
+	ev(core.HarnessEventArgs{Event: core.HarnessTurnStart, PromptID: "t1"})
+	ev(core.HarnessEventArgs{Event: core.HarnessTurnEnd, PromptID: "t1", Outcome: core.HarnessOutcomeFailed, Error: "overloaded"})
+	notified = nil
+	if _, err := f.e.Retry(ctx, core.AdminTarget{Target: "w1"}); err != nil || !slices.Contains(notified, spawned.ParticipantID) {
+		t.Fatalf("retry of an idle worker: %v, woken %v; want it woken", err, notified)
+	}
+	if n := retries(w); n != 1 {
+		t.Fatalf("%d retry mails; want 1", n)
+	}
+
+	ev(core.HarnessEventArgs{Event: core.HarnessTurnStart, PromptID: "t2"})
+	if _, err := f.e.Retry(ctx, core.AdminTarget{Target: "w1"}); err == nil || !strings.Contains(err.Error(), "working") {
+		t.Fatalf("retry of a worker in a turn: %v; want refused", err)
+	}
+
+	if _, err := f.e.Agent(ctx, f.lead, core.AgentArgs{Action: core.AgentStop, Target: "w1"}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.e.Retry(ctx, core.AdminTarget{Target: "w1"})
+	if err != nil || r.RunID == spawned.RunID || len(f.rt.Starts()) != 2 || !f.rt.Starts()[1].Resume {
+		t.Fatalf("retry of a stopped worker = %+v, %v, starts %+v; want its session resumed", r, err, f.rt.Starts())
+	}
+	again := f.rt.Starts()[1]
+	w2, err := f.e.Authenticate(ctx, again.ParticipantID, again.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := retries(w2); n != 2 { // no turn finished on the first: it waits too
+		t.Fatalf("after the resume %d retry mails; want 2, the first and the one sent with the resume", n)
 	}
 }

@@ -64,6 +64,67 @@ func TestTopWorkerStats(t *testing.T) {
 	}
 }
 
+// A worker's tail goes back into its earlier runs while its current one has fewer lines than asked:
+// a reload or resume starts a new log, and a worker just restarted showed nothing (seen live). A run
+// that showed nothing gets no rule; raw (JSON) output gets none at all.
+func TestWorkerTailSpansRuns(t *testing.T) {
+	dir := t.TempDir()
+	for run, body := range map[string]string{
+		"r1": `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done it"}]}}`,
+		"r2": `{"type":"extension_ui_request","method":"setStatus"}`,
+		"r3": `{"type":"extension_ui_request","method":"setStatus"}`,
+	} {
+		path := local.LogPath(dir, "w", run)
+		os.MkdirAll(filepath.Dir(path), 0o700)
+		os.WriteFile(path, []byte(body+"\n"), 0o600)
+	}
+	r := proto.TailResult{WorkerLog: core.WorkerLog{ParticipantID: "w", RunID: "r3"}, Path: local.LogPath(dir, "w", "r3")}
+	lines, _, _, err := workerLines(r, r.Path, formats[driverLog], 10, false)
+	if err != nil || len(lines) != 2 || !strings.Contains(lines[0], "done it") || lines[1] != "-- run r3" {
+		t.Fatalf("tail lines %q, %v; want r1's line, then the rule of r3", lines, err)
+	}
+	raw, _, _, err := workerLines(r, r.Path, formats[driverLog], 10, true)
+	if err != nil || slices.ContainsFunc(raw, func(l string) bool { return strings.HasPrefix(l, "-- ") }) {
+		t.Fatalf("raw lines %q, %v; want records only", raw, err)
+	}
+}
+
+// The logs of a gone participant are not read: one never read shows nothing, one read before keeps
+// what was read. A gone row never takes the place of a live row that reads the same transcript.
+func TestTopGoneLogsNotRead(t *testing.T) {
+	dir := t.TempDir()
+	appendTo := func(path, rec string) {
+		os.MkdirAll(filepath.Dir(path), 0o700)
+		f, _ := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		f.WriteString(rec + "\n")
+		f.Close()
+	}
+	path := local.LogPath(dir, "w1", "r1")
+	appendTo(path, `{"type":"turn_end"}`)
+	transcript := &core.Transcript{Path: filepath.Join(dir, "s.jsonl"), Format: "pi"}
+	turn := `{"type":"message","message":{"role":"assistant"}}`
+	appendTo(transcript.Path, turn)
+	ps := func(worker string) proto.PsResult {
+		return proto.PsResult{State: core.State{Teams: []core.TeamState{{Members: []core.MemberState{
+			{ID: "w1", RunID: "r1", Headless: true, Capabilities: []string{core.CapUsage}, State: worker},
+			{ID: "m", Transcript: transcript, State: "idle"},
+			{ID: "old", Transcript: transcript, State: "gone"}}}}}} // m's session's row before it moved
+	}
+	m := &topModel{dir: dir, ps: ps("gone")}
+	if m.logs = readLogs(dir, m.ps, nil); len(m.logs) != 1 || m.stats()["m"].Turns != 1 {
+		t.Fatalf("gone, never read: logs %v; want only the live member's transcript", m.logs)
+	}
+	m.ps = ps("idle")
+	m.logs = readLogs(dir, m.ps, m.logs)
+	appendTo(path, `{"type":"turn_end"}`)
+	appendTo(transcript.Path, turn)
+	m.ps = ps("gone")
+	m.logs = readLogs(dir, m.ps, m.logs)
+	if got := m.stats(); got["w1"].Turns != 1 || got["m"].Turns != 2 {
+		t.Fatalf("stats %+v; want w1 as read before it went (1 turn, its file not read again), m read on (2)", got)
+	}
+}
+
 // Switching the tail from w1 to w2 never shows w1's lines under w2, also while the fetch in
 // flight still carries w1's tail. A team's line shows its gate's tail.
 func TestTopTailFollowsTheSelection(t *testing.T) {
@@ -463,10 +524,10 @@ func TestTopEventsBoxAndKeyLines(t *testing.T) {
 	}
 	keys := got[len(got)-2:]
 	if !strings.Contains(keys[0], "enter open/close") || !strings.Contains(keys[1], "x kill") || !strings.HasPrefix(got[len(got)-3], "────") {
-		t.Fatalf("key lines = %q; want a rule, then move and look, then act and toggle", got[len(got)-3:])
+		t.Fatalf("key lines = %q; want a rule, then move, look and toggle, then act", got[len(got)-3:])
 	}
 	// The two key lines are one grid: the i-th entries start at the same cell.
-	for _, pair := range [][2]string{{"←/→ tab", "M model"}, {"enter open/close", "e events"}, {"esc back", "n notices"}} {
+	for _, pair := range [][2]string{{"←/→ tab", "r retry"}, {"enter open/close", "R reload"}, {"esc back", "M model"}, {"e events", "? all keys"}} {
 		if a, b := strings.Index(keys[0], pair[0]), strings.Index(keys[1], pair[1]); lipgloss.Width(keys[0][:a]) != lipgloss.Width(keys[1][:b]) {
 			t.Fatalf("key lines = %q; want %q above %q", keys, pair[0], pair[1])
 		}
@@ -852,5 +913,37 @@ func TestTopQuitDuringDragKeepsWidth(t *testing.T) {
 	m.Update(tea.KeyPressMsg{Text: "q"})
 	if got := loadTopState(dir).Side; got != 60 {
 		t.Fatalf("quit mid-drag saved width %d; want 60", got)
+	}
+}
+
+// top writes what it read to the log cache, so the next top (or ps --json) reads on from there
+// instead of reading every transcript again (seen: 1.6 GB, about 50 s, at each top start).
+func TestTopFetchSavesTheLogCache(t *testing.T) {
+	dir := daemon(t)
+	transcript := filepath.Join(dir, "sess.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"type":"message","message":{"role":"user"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	session, err := Dial(dir, false) // open while top reads: the solo is live
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	var j core.JoinResult
+	if _, err := session.CallInto(proto.VerbJoinAuto, core.JoinAutoArgs{Cwd: dir, Harness: "pi", Mode: "rpc", HarnessRef: "s1",
+		Transcript: &core.Transcript{Path: transcript, Format: "pi"}}, &j); err != nil {
+		t.Fatal(err)
+	}
+	c, err := (&env{admin: true, dir: dir}).connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	m := newTopModel(c, dir)
+	if f := m.fetch()().(fetched); f.err != nil {
+		t.Fatal(f.err)
+	}
+	if st, ok := loadLogCache(dir)[transcript]; !ok || st.off == 0 {
+		t.Fatalf("log cache = %+v; want the transcript read to its end", loadLogCache(dir))
 	}
 }

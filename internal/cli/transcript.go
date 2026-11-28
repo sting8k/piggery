@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/sting8k/piggery/internal/core"
 	"github.com/sting8k/piggery/internal/driver/local"
@@ -24,6 +27,12 @@ type transcriptReader interface {
 	// read is called once per record, in file order, on one reader per file, so a reader may
 	// keep state across records (message ids seen, a tool's name by its call id).
 	read(rec []byte) record
+}
+
+// counter is a reader with a cheaper read for what scan keeps (ctx and turns): the same record
+// as read gives without its line, which costs most of a read (tailLine, clip).
+type counter interface {
+	count(rec []byte) record
 }
 
 // resumable is a reader whose state matters for ctx and turns (not only for tail lines): its state
@@ -54,10 +63,15 @@ var formats = map[string]func() transcriptReader{driverLog: func() transcriptRea
 
 type driverReader struct{}
 
-func (driverReader) read(rec []byte) record {
+func (d driverReader) read(rec []byte) record {
+	r := d.count(rec)
+	r.line, _ = tailLine(rec)
+	return r
+}
+
+func (driverReader) count(rec []byte) record {
 	var r record
 	r.turns, r.ctx, r.hasCtx = local.RecordUsage(rec)
-	r.line, _ = tailLine(rec)
 	return r
 }
 
@@ -71,8 +85,14 @@ func scan(newReader func() transcriptReader, recs [][]byte, st logState) logStat
 			r.load(st.state)
 		}
 	}
+	c, counts := st.reader.(counter)
 	for _, rec := range recs {
-		r := st.reader.read(rec)
+		var r record
+		if counts {
+			r = c.count(rec)
+		} else {
+			r = st.reader.read(rec)
+		}
 		if r.hasCtx {
 			st.tokens, st.seen = r.ctx, true
 		}
@@ -188,6 +208,39 @@ func lastLines(path string, newReader func() transcriptReader, n int, raw bool) 
 			return lines[max(0, len(lines)-n):], off, reader, nil
 		}
 	}
+}
+
+// workerLines is lastLines for what tailSource gave. A worker's run log is topped up with the last
+// lines of its earlier runs (one file each, named by run id, so in time order) while it has fewer
+// than n, each later run after the "-- run <id>" line tail -f writes there (not in raw output): a
+// reload or resume starts a new file, and without them a worker just restarted shows nothing. Only
+// path is read on from off.
+func workerLines(r proto.TailResult, path string, newReader func() transcriptReader, n int, raw bool) ([]string,
+	int64, transcriptReader, error) {
+	lines, off, reader, err := lastLines(path, newReader, n, raw)
+	if err != nil || r.RunID == "" {
+		return lines, off, reader, err
+	}
+	runs, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "*.jsonl"))
+	slices.Sort(runs)
+	newer := path
+	for i := len(runs) - 1; i >= 0 && len(lines) < n; i-- {
+		if runs[i] >= newer {
+			continue
+		}
+		older, _, _, err := lastLines(runs[i], newReader, n-len(lines), raw)
+		if err != nil {
+			break
+		}
+		if len(older) == 0 { // a run that showed nothing (restarted before a turn): no rule of its own
+			continue
+		}
+		if !raw {
+			older = append(older, "-- run "+strings.TrimSuffix(filepath.Base(newer), ".jsonl"))
+		}
+		lines, newer = append(older, lines...), runs[i]
+	}
+	return lines, off, reader, nil
 }
 
 // lineStart reports whether off in the file at path begins a line.

@@ -106,6 +106,10 @@ type conn struct {
 	// participant verb on this connection, so a superseded process gets run.stale.
 	caller *core.Caller
 	ident  uint64 // order of its identify (server.idents); the newest gets the wake
+	// joined is the run a hostless join.auto on this connection placed, until identify sets caller
+	// (guarded by server.mu). The adapter identifies on the same connection, so a close before
+	// that is the process dying in between: the run ends gone like an identified one.
+	joined *core.Caller
 	host   string // the host it identified by (peerHostOK passed), or ""; join.auto rebinds it (rebindHost)
 
 	hmu   sync.Mutex
@@ -371,15 +375,18 @@ func waits(req proto.Request) bool {
 	return json.Unmarshal(req.Args, &a) == nil && a.Wait > 0
 }
 
-// closeConn drops c. If c was identified and no other live connection is identified for the same
-// participant, the participant goes gone. Not while the daemon itself is stopping: the sessions are
-// still alive and will reconnect (recovery).
+// closeConn drops c. If c was identified, or placed a run with join.auto and never identified, and
+// no other live connection is identified for the same participant, the participant goes gone. Not
+// while the daemon itself is stopping: the sessions are still alive and will reconnect (recovery).
 func (s *server) closeConn(ctx context.Context, c *conn) {
 	c.cancel()
 	c.nc.Close()
 	s.mu.Lock()
 	delete(s.conns, c)
 	caller, others := c.caller, false
+	if caller == nil {
+		caller = c.joined
+	}
 	if caller != nil {
 		for o := range s.conns {
 			if o.caller != nil && o.caller.ParticipantID == caller.ParticipantID && o.caller.RunID == caller.RunID {
@@ -498,10 +505,17 @@ func (s *server) handle(ctx context.Context, cn *conn, req proto.Request) proto.
 			if err == nil && a.Host != "" {
 				s.rebindHost(ctx, a.Host)
 			}
+			// A host's join comes from a short-lived hook process; its session lives on in that host.
+			if err == nil && a.Host == "" {
+				s.mu.Lock()
+				cn.joined = &core.Caller{ParticipantID: r.ID, RunID: r.RunID}
+				s.runs[r.ID] = r.RunID // the participant's current run is now this one
+				s.mu.Unlock()
+			}
 			return r, err
 		})
 	case proto.VerbTeamUp, proto.VerbJoin, proto.VerbLog, proto.VerbRelease,
-		proto.VerbWhy, proto.VerbDoctor, proto.VerbLabels, proto.VerbTeamDown, proto.VerbGC, proto.VerbPs, proto.VerbTail, proto.VerbShutdown, proto.VerbAbort, proto.VerbKill, proto.VerbResume, proto.VerbReload, proto.VerbModel, proto.VerbModels:
+		proto.VerbWhy, proto.VerbDoctor, proto.VerbLabels, proto.VerbTeamDown, proto.VerbGC, proto.VerbPs, proto.VerbTail, proto.VerbShutdown, proto.VerbAbort, proto.VerbKill, proto.VerbResume, proto.VerbRetry, proto.VerbReload, proto.VerbModel, proto.VerbModels:
 		if !s.isAdmin(req.AdminToken) {
 			return errResponse(req.ID, s.unauthorized(req.Verb, "admin token required"))
 		}
@@ -535,6 +549,8 @@ func (s *server) handle(ctx context.Context, cn *conn, req proto.Request) proto.
 			return call(req, func(a core.AdminTarget) (any, error) { return s.eng.Kill(ctx, a) })
 		case proto.VerbResume:
 			return call(req, func(a core.AdminTarget) (any, error) { return s.eng.Resume(ctx, a) })
+		case proto.VerbRetry:
+			return call(req, func(a core.AdminTarget) (any, error) { return s.eng.Retry(ctx, a) })
 		case proto.VerbReload:
 			return call(req, func(a core.ReloadArgs) (any, error) { return s.eng.Reload(ctx, a) })
 		case proto.VerbModel:

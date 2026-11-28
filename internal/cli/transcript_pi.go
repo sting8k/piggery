@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -18,7 +19,36 @@ func init() {
 
 type piReader struct{}
 
-func (piReader) read(rec []byte) record {
+// count is read's ctx and turns: an assistant message, parsed only for its usage.
+func (piReader) count(rec []byte) record {
+	var out record
+	if !bytes.Contains(rec, []byte(`"assistant"`)) {
+		return out
+	}
+	var r struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role  string `json:"role"`
+			Usage *struct {
+				Input, Output, CacheRead, CacheWrite, TotalTokens int
+			} `json:"usage"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(rec, &r) != nil || r.Type != "message" || r.Message.Role != "assistant" {
+		return out
+	}
+	out.turnEnd = true
+	if u := r.Message.Usage; u != nil {
+		n := u.TotalTokens
+		if n == 0 {
+			n = u.Input + u.Output + u.CacheRead + u.CacheWrite
+		}
+		out.ctx, out.hasCtx = n, n > 0 // a failed call reports zeros: not the context
+	}
+	return out
+}
+
+func (p piReader) read(rec []byte) record {
 	var r struct {
 		Type    string `json:"type"`
 		Message struct {
@@ -28,12 +58,9 @@ func (piReader) read(rec []byte) record {
 			ErrorMessage string          `json:"errorMessage"`
 			ToolName     string          `json:"toolName"`
 			IsError      bool            `json:"isError"`
-			Usage        *struct {
-				Input, Output, CacheRead, CacheWrite, TotalTokens int
-			} `json:"usage"`
 		} `json:"message"`
 	}
-	var out record
+	out := p.count(rec)
 	if json.Unmarshal(rec, &r) != nil {
 		return out
 	}
@@ -47,14 +74,6 @@ func (piReader) read(rec []byte) record {
 	m := r.Message
 	switch m.Role {
 	case "assistant":
-		out.turnEnd = true
-		if u := m.Usage; u != nil {
-			n := u.TotalTokens
-			if n == 0 {
-				n = u.Input + u.Output + u.CacheRead + u.CacheWrite
-			}
-			out.ctx, out.hasCtx = n, n > 0 // a failed call reports zeros: not the context
-		}
 		if m.StopReason == "error" || m.ErrorMessage != "" {
 			out.line = "! assistant error: " + clip(m.ErrorMessage)
 			return out

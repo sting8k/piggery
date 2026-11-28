@@ -11,7 +11,7 @@ summary: Lanes of work (code, research, writing, operations…) where the Human 
 auto_join_role: supervisor   # the founder's role when a session founds a team from this template
 roles:
   supervisor:
-    description: Settles goal and trade-offs with the Human, opens the lane with a brief, watches for drift, and brings back what the Human must decide.
+    description: Settles goal and trade-offs with the Human, opens a lane for each separate part with a brief, watches for drift, and brings back what the Human must decide.
     instructions_file: prompts/slp/supervisor.md   # inlined by `piggery --admin team up`
     tools: [send, inbox, who, agent]
     can_spawn: [lead]
@@ -19,7 +19,7 @@ roles:
     spawn:                 # how piggery starts this role's workers
       allow_tools: []      # native tools the harness profile turns off that this role keeps
   lead:
-    description: Owns the lane's plan, splits it into scopes with one owner each, judges the evidence, and integrates.
+    description: Owns the lane's plan, gives each scope to a Peer, judges the evidence, and integrates.
     instructions_file: prompts/slp/lead.md
     tools: [send, inbox, who, agent]
     can_spawn: [peer]

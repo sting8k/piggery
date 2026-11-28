@@ -1114,7 +1114,7 @@ func (m *topModel) keyLines(w int) []string {
 	}
 	act := m.keys.act()
 	mem, team := m.selMember()
-	act[1].SetEnabled(mem != nil && view.Pickable(*mem, team.ID, m.ps.Closed)) // M model is always listed, dim where it does nothing
+	act[3].SetEnabled(mem != nil && view.Pickable(*mem, team.ID, m.ps.Closed)) // M model is always listed, dim where it does nothing
 	return keyGrid(w, m.keys.look(), act)
 }
 

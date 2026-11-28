@@ -563,9 +563,11 @@ func (e *Engine) WorkerLog(ctx context.Context, a WorkerLogArgs) (WorkerLog, err
 		}
 		out.ParticipantID = p.id
 		// Only a process of the participant's current run: one that was a headless worker and is
-		// now a session (a resume in a TUI) has its old driver log, not what it does now.
+		// now a session (a resume in a TUI) has its old driver log, not what it does now. While a new
+		// run starts (reload, resume: no process of it yet) its last run's log is still the one.
 		err = t.QueryRowContext(t.ctx, `SELECT pr.run_id FROM processes pr JOIN participants q ON q.id=pr.participant_id
-			AND q.run_id=pr.run_id WHERE pr.participant_id=? ORDER BY pr.started_at DESC LIMIT 1`, p.id).Scan(&out.RunID)
+			AND (q.run_id=pr.run_id OR q.state IN ('requested','starting')) WHERE pr.participant_id=?
+			ORDER BY pr.started_at DESC LIMIT 1`, p.id).Scan(&out.RunID)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return internal(err)
 		}

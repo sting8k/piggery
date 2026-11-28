@@ -47,6 +47,7 @@ Tests
   tables of permutations along the same code path. Do not tighten an older test just to pin a new
   look.
 - Before adding a test, look for one that already covers the path; extend it instead.
+- A check that can hang (it waits on another process, a server or a signal) runs with a time limit.
 - A visual or UI change is verified by running it (render, screenshot, measure), not by freezing
   its text in a test.
 - Report the test lines you added and removed with your work.

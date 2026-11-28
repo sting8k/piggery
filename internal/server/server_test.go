@@ -224,6 +224,35 @@ func TestIdentifiedConnectionWakeAndGone(t *testing.T) {
 	}
 }
 
+// A process that dies between join.auto and identify (its connection closes first) leaves its solo
+// gone, not idle forever: the same session joins again and goes on as that participant.
+func TestJoinedConnectionCloseBeforeIdentifyGone(t *testing.T) {
+	dir := startServer(t)
+	args := core.JoinAutoArgs{Cwd: dir, Harness: "pi", Mode: "rpc", HarnessRef: "sess-short"}
+	first, err := cli.Dial(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var j core.JoinResult
+	if _, err := first.CallInto(proto.VerbJoinAuto, args, &j); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var again core.JoinResult
+		_, err := dial(t, dir).CallInto(proto.VerbJoinAuto, args, &again)
+		if err == nil {
+			if again.ID != j.ID {
+				t.Fatalf("join again = %s, want the same participant %s", again.ID, j.ID)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("join again after the first process closed: %v", err)
+		}
+	}
+}
+
 // rawConn is a driver-like client: one socket, requests with auth, push frames interleaved.
 type rawConn struct {
 	t      *testing.T

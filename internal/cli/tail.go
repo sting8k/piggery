@@ -55,7 +55,7 @@ func (e *env) tail(args []string) error {
 	if err != nil {
 		return err
 	}
-	shown, off, reader, err := lastLines(path, newReader, *n, e.json && !*asView)
+	shown, off, reader, err := workerLines(r, path, newReader, *n, e.json && !*asView)
 	if err != nil {
 		return err
 	}

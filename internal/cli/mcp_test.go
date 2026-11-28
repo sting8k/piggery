@@ -135,8 +135,15 @@ func TestMCP(t *testing.T) {
 			if err != nil {
 				return
 			}
-			b, _ := io.ReadAll(c)
-			nudges <- string(b)
+			// The two lines a nudge is (auth, then the message), not a read to EOF: on Windows a unix
+			// socket read can miss the peer's close (golang/go#83125).
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			r := bufio.NewReader(c)
+			l1, _ := r.ReadString('\n')
+			l2, _ := r.ReadString('\n')
+			extra, _ := r.Peek(r.Buffered()) // a nudge is one write: a line after the second shows here
+			c.Close()
+			nudges <- l1 + l2 + string(extra)
 		}
 	}()
 

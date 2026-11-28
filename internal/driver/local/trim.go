@@ -41,6 +41,12 @@ var trimMu sync.Mutex
 // assistant message_end with usage (its totalTokens, or input, output and cache together; or the
 // last one the trimmed record kept). The latest context wins; turns add up.
 func RecordUsage(rec []byte) (turns, ctx int, hasCtx bool) {
+	// Most records (streamed updates, tool output) are none of these: skip them without parsing.
+	// A name found in a string of another record only costs the parse below, which decides.
+	if !bytes.Contains(rec, []byte(`"turn_end"`)) && !bytes.Contains(rec, []byte(`"`+trimmedType+`"`)) &&
+		!(bytes.Contains(rec, []byte(`"message_end"`)) && bytes.Contains(rec, []byte(`"assistant"`))) {
+		return 0, 0, false
+	}
 	var r struct {
 		trimmed
 		Message struct {
