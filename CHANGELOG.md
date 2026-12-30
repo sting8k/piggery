@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Keep the current turn open when MCP connects after the prompt hook in Claude Code or Codex.
+  This prevents repeated wake prompts as tools finish while mail is waiting.
+
 ## v0.14.0 - 2026-11-29
 
 A worker whose turn stopped on an error can be told to go on with `piggery retry` (`r` in `top`), `top` starts in about a second on a machine with many logs, and the `slp` template splits a goal into lanes whose Leads give every scope to a Peer.

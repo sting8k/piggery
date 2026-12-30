@@ -140,6 +140,9 @@ tools beyond the four: give a role `send` and say in its prompt what to send.
 | Role card | system prompt (Codex: developer instructions) | system prompt | MCP instructions | MCP instructions |
 | Context, turns and tail in `top` | yes | yes (its session file) | yes (its transcript) | yes (its rollout; none for an ephemeral thread) |
 
+In Claude Code and Codex, a turn started by a hook stays open when MCP connects mid-turn.
+Mail arrives through the running turn without queuing extra wake prompts.
+
 Mail is held while a session waits on a permission prompt (Claude, Codex, pi) and goes out after it;
 omp does not report one. After Esc in Claude no signal reaches piggery, so the turn closes, unacked,
 at your next prompt.
