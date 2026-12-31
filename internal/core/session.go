@@ -74,8 +74,13 @@ func (e *Engine) Identify(ctx context.Context, c Caller, a IdentifyArgs) (Identi
 					return internal(err)
 				}
 			}
-			if err := t.closeOpenTurns(p.run); err != nil {
-				return err
+			// Host hooks own the turn independently of the MCP socket. Its first
+			// identify may arrive after the prompt hook, even during a permission wait.
+			liveHost := c.ByHost && !a.NewRun && (p.state == "working" || p.state == "awaiting_permission")
+			if !liveHost {
+				if err := t.closeOpenTurns(p.run); err != nil {
+					return err
+				}
 			}
 		}
 		// A new run, a reconnect after gone, or a spawned worker's first identify: ready.

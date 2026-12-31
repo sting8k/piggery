@@ -322,3 +322,53 @@ func TestInterruptedEndLeavesAPermissionPrompt(t *testing.T) {
 			state, open, unacked, woken)
 	}
 }
+
+// The prompt hook can start a turn before the host's MCP connection identifies.
+// Releasing permissions must deliver mail in that turn without queuing extra prompts.
+func TestHostIdentifyDuringTurn(t *testing.T) {
+	wakes := 0
+	f := newFixture(t, nil, core.WithNotify(func(string) { wakes++ }))
+	host := f.bob
+	host.ByHost = true
+	event := func(kind string) core.HarnessEventResult {
+		t.Helper()
+		r, err := f.e.HarnessEvent(ctx, host, core.HarnessEventArgs{
+			Event: kind, PromptID: "active", Outcome: core.HarnessOutcomeOK,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	identify := func() {
+		t.Helper()
+		if _, err := f.e.Identify(ctx, host, core.IdentifyArgs{Mode: "interactive"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event(core.HarnessTurnStart)
+	identify()
+	delivered := 0
+	for i := range 7 {
+		f.send(t, f.alice, core.SendArgs{To: "bob", Body: "review ready"})
+		for j := range 4 {
+			event(core.HarnessPermission)
+			if i == 1 && j == 0 {
+				identify() // The host is still waiting for permission.
+			}
+			r := event(core.HarnessToolBoundary)
+			delivered += strings.Count(r.Text, "review ready")
+		}
+	}
+	if wakes != 0 || delivered != 7 {
+		t.Fatalf("during turn: %d wakes, %d deliveries, want 0 and 7", wakes, delivered)
+	}
+	event(core.HarnessTurnEnd)
+	if mail, err := f.e.Inbox(ctx, host, core.InboxArgs{}); err != nil || len(mail) != 0 {
+		t.Fatalf("after completion: mail %v, error %v", mail, err)
+	}
+	f.send(t, f.alice, core.SendArgs{To: "bob", Body: "new task"})
+	if wakes != 1 {
+		t.Fatalf("idle: got %d wakes, want 1", wakes)
+	}
+}
