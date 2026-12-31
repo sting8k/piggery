@@ -1,9 +1,20 @@
 # Changelog
 
-## Unreleased
+## v0.14.1 - 2026-12-31
 
-- Keep the current turn open when MCP connects after the prompt hook in Claude Code or Codex.
-  This prevents repeated wake prompts as tools finish while mail is waiting.
+In a Claude Code or Codex session you opened yourself, mail that arrives while it works stays in the running turn instead of queuing repeated wake prompts.
+
+Upgrade: `piggery update`. No integration moves and the database is unchanged (schema 31), so open
+sessions need no restart.
+
+### Fixed
+
+- **Keep an active Claude Code or Codex turn open when MCP identifies mid-turn** (#46, #47). When
+  the session's MCP server connected after the prompt hook had already opened a turn (or while
+  waiting on a permission prompt), piggery closed the open turn; mail then missed the tool boundary
+  and each new message or answered permission prompt queued another `[piggery] wake` prompt. The
+  turn now stays open and receives mail at the next tool call. Thanks to @duyhieu9898 for the
+  report, reproduction and fix.
 
 ## v0.14.0 - 2026-11-29
 
